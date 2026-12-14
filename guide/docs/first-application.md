@@ -79,8 +79,9 @@ connector](connectors.md#adding-a-connector).
 ## 5. Write an entity
 
 An entity says what a subject is and where its data lives. The quickest way is **New entity…** in
-the **Probe editor**: pick the root table from the imported schema and follow its keys to other
-tables, then check and create it. See [New entity](web-app/probes.md#new-entity).
+the **Probe editor**: pick the root table from the imported schema, give one real subject's ID as
+the sample, and follow its keys to other tables, seeing each one find the sample or not, then
+create it. See [New entity](web-app/probes.md#new-entity).
 
 Or write it yourself. Create `probeowl/wallet/entities/topup.yaml`:
 
@@ -108,7 +109,9 @@ Every lookup is a single `SELECT`, with its keys as `:parameters`, never pasted 
 
 ## 6. Write a probe, and run it
 
-Open the **Probe editor**, choose the entity, and start a new probe:
+Once the entity is created, **Write a probe for topup** opens the **Probe editor** with a new
+Validate probe of it: give it an id and a title, and **Start the draft**. Or open the editor,
+choose the entity, and start a new probe. Either way, the probe is YAML:
 
 ```yaml
 probe: topup_completed
@@ -121,7 +124,12 @@ expect:
 ```
 
 Saving runs the [save checks](safety.md#save-checks) and shows you the change before writing it.
-Then run it from **Validate** with a real ID, or test-run the draft before you save.
+Once it's written, **Validate on the sample** opens **Validate** with the entity, the probe and the
+sample the entity was built against filled in. Nothing runs until you give a reason, and a
+reference in Production, and press **Validate**: it's a run like any other, audited with your
+name. It's offered in the browser session the entity was created in, in the environment its sample
+was looked up in. Otherwise run it from **Validate** with a real ID, or test-run the draft before you
+save.
 
 Check the whole folder at any time:
 

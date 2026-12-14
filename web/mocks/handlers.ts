@@ -1,12 +1,18 @@
 // Author: @SaadZarook
 import { stringify } from "yaml";
+import { sampleRun } from "./fixtures/sampleRun";
 import { parse } from "yaml";
 import { delay, http, HttpResponse } from "msw";
 import type { ApplicationSummary, CatalogChange, CatalogReview, CatalogTable, TableReview, DraftConnection, KillSwitch, KillTarget, ProbeChange, SaveApplication, SaveConnector, SaveEntity, SaveSecret, SaveProbe, SetKillSwitch, StartRun } from "../src/api/client";
 import type { CompareRequest } from "../../plugins/compare_files/web/types";
 import { compareFilesManifest, compareFilesResult } from "./fixtures/compareFiles";
 import { auditEvents } from "./fixtures/audit";
-import type { FieldError, HealthyAttempt, HealthyComparison, Run, RunbookView, StepInRun } from "../src/api/client";
+import type { FieldError, HealthyAttempt, HealthyComparison, Run, RunbookView, SaveCheck, StepInRun } from "../src/api/client";
+import draftRunTimeFilter from "./fixtures/backend/draft-run-time-filter.json";
+import entitySavePlanScan from "./fixtures/backend/entity-save-plan-scan.json";
+import entitySaveTimeFilter from "./fixtures/backend/entity-save-time-filter.json";
+import stepPlanNotRun from "./fixtures/backend/step-plan-not-run.json";
+import stepPlanScan from "./fixtures/backend/step-plan-scan.json";
 import { CONFIGURATION_HEADER } from "../src/api/configuration";
 import { mockSearch, type Searchable } from "./search";
 import { detectIdentifier } from "../src/identifiers";
@@ -21,6 +27,7 @@ import {
   draftRun,
   passingReport,
   unboundReport,
+  unboundUatReport,
   piiReport,
   timeFilterReport,
   unreadableReport,
@@ -28,6 +35,7 @@ import {
   failedValidateRun,
   inProduction,
   inactiveVisitorRun,
+  notConfiguredCardRun,
   plantedCardRun,
   runningCardRun,
   runningValidateRun,
@@ -76,6 +84,8 @@ const written = new Map<string, CatalogTable[]>();
 const versions = new Map<string, number>();
 const baseOf = (application: string) => `sha256:mock-${versions.get(application) ?? 0}`;
 /** A confirm of this table finds catalog.yaml edited by someone else after its preview, once. */
+// A sample whose first lookup hits the run limit, so the graph's Retry can be seen (#163).
+const RUN_LIMIT_ONCE = new Set(["VP00000429"]);
 const CONFLICTS_ONCE = new Set(["user_provider_ids", "topup_conflict"]);
 const FAILS_ONCE = new Set(["visitor_cards"]);
 const killSwitches: KillSwitch[] = [];
@@ -109,34 +119,23 @@ const catalogOf = (application: string): CatalogTable[] | undefined => {
 const KEY_ROLES = ["primary_key", "link", "external_key"];
 
 /**
- * A new entity's failed save checks, each named "check: location" as the backend names them: a lookup by a
- * column with no index (here: status) fails the index check, and a Transaction, Log or Audit table read by a
- * column the catalog does not call a key fails the time filter, as rules.py's would.
+ * A new entity's refusal, as the backend gives it for the two cases the wizard's specs build: cards
+ * looked up by status, which the plan check finds would read the whole table, and topups (a
+ * Transaction table) read by a column the catalog doesn't call a key. Both answers are the backend's
+ * own (backend/tests/test_mock_answers.py, #108); anything else passes.
  */
-function entityFailures(application: string, text: string): { field: string; message: string }[] {
+function entityRefusal(application: string, text: string): Problem | undefined {
   const entity = parse(text) as { locations?: Record<string, { using?: string; lookup?: string }> };
-  const failures: FieldError[] = [];
-  for (const [name, location] of Object.entries(entity.locations ?? {})) {
+  for (const location of Object.values(entity.locations ?? {})) {
     const read = /FROM (?:\w+\.)?(\w+) WHERE (\w+) = :/.exec(location.lookup ?? "");
     if (!read) continue;
     const [, table = "", column = ""] = read;
-    if (column === "status") {
-      failures.push({ field: `Index check: ${name}`, check: "Index check", location: name, message: `the lookup would read all of ${table}: no index on status` });
-      continue;
-    }
+    if (table === "cards" && column === "status") return entitySavePlanScan as Problem;
+    if (table !== "topups") continue;
     const entry = catalogOf(application)?.find((t) => t.connector === location.using && t.table === table);
-    const time = Object.entries(entry?.columns ?? {}).find(([, c]) => c.roles.includes("time"))?.[0];
-    if (!entry || !["transaction", "log", "audit"].includes(entry.label) || time === undefined) continue;
-    if (entry.columns[column]?.roles.some((role) => KEY_ROLES.includes(role))) continue;
-    const label = entry.label.charAt(0).toUpperCase() + entry.label.slice(1);
-    failures.push({
-      field: `Time filter: ${name}`,
-      check: "Time filter",
-      location: name,
-      message: `${table} is a ${label} table: filter on its time column ${time} from a parameter (for example ${time} >= :since), or look rows up by a key (a primary key, link or external key column = :parameter, or IN a short list)`,
-    });
+    if (entry && !entry.columns[column]?.roles.some((role) => KEY_ROLES.includes(role))) return entitySaveTimeFilter as Problem;
   }
-  return failures;
+  return undefined;
 }
 
 function reviewOf(application: string): CatalogReview | undefined {
@@ -210,7 +209,8 @@ function diffFor(application: string, entry: CatalogTable): string {
   return [`--- a/${path}`, `+++ b/${path}`, `@@ tables @@`, ...removed, ...added].join("\n");
 }
 
-const polls = new Map<string, { seen: number; request: StartRun; fromRun?: string }>();
+// sample: the entity graph's draft entity, for a sample lookup (#163).
+const polls = new Map<string, { seen: number; request: StartRun; fromRun?: string; sample?: string }>();
 const comparisons = new Map<string, { attempt: HealthyAttempt; healthy?: string; seen: number }>();
 const failedOnce = new Set<string>();
 let nextRun = 1;
@@ -232,6 +232,44 @@ function problem(status: number, title: string, detail: string, errors?: { field
   });
 }
 
+interface Problem {
+  type: string;
+  title: string;
+  status: number;
+  detail: string;
+  instance?: string;
+  errors?: FieldError[];
+}
+
+/** One of the backend's own answers (web/mocks/fixtures/backend), as it is. */
+function answer(found: Problem) {
+  return json(found, { status: found.status, headers: { "Content-Type": "application/problem+json" } });
+}
+
+/** A draft refused for its failed save checks, shaped as the backend's refuse_failures shapes it. */
+/**
+ * As the backend checks an existing entity with each of its probes (#161, #174), simplified: a probe
+ * reads every location its entity has on disk, so one the change removes breaks it, unless the probe
+ * is sent fixed with the entity, its YAML no longer counting that location.
+ */
+function brokenBy(application: string, entity: string, text: string, probes: Record<string, string>): SaveCheck[] {
+  const stored = entitiesOf(application).find((e) => e.entity === entity);
+  if (!stored) return [];
+  const now = Object.keys((parse(text) as { locations?: Record<string, unknown> }).locations ?? {});
+  const gone = Object.keys(stored.locations).filter((l) => !now.includes(l));
+  const known = (application === "wallet" ? walletProbes : application === "card_access" ? cardAccessProbes : []).filter((p) => p.entity === entity);
+  return known.flatMap((probe) =>
+    gone
+      .filter((location) => probes[probe.name] === undefined || probes[probe.name]?.includes(`count(${location})`))
+      .map((location): SaveCheck => ({ check: "Expectations", status: "fail", message: `probe ${probe.name}: an expectation reads location ${location}, which ${entity} no longer has`, plan_not_run: false })),
+  );
+}
+
+function refused(instance: string, failed: SaveCheck[]) {
+  const errors = failed.map((c) => ({ field: c.location ? `${c.check}: ${c.location}` : c.check, message: c.message, check: c.check, ...(c.location ? { location: c.location } : {}) }));
+  return answer({ type: "about:blank", title: "Unprocessable Entity", status: 422, detail: `the draft does not pass its save checks: ${failed[0]?.message ?? ""}`, instance, errors });
+}
+
 /** A draft test run is polled under this probe name. */
 const DRAFT_PREFIX = "draft:";
 
@@ -243,6 +281,10 @@ interface DraftBody {
 
 // mock-prod-unbound: Card access's access_db has no Production binding, so a probe enabled there fails (#95).
 const prodUnbound = (application: string) => application === "card_access" && localStorage.getItem("mock-prod-unbound") !== null;
+const uatUnbound = (application: string) => application === "card_access" && localStorage.getItem("mock-uat-unbound") !== null;
+
+/** The probe editor's draft entity that reads topups, a Transaction table, by status (backend case draft-run-time-filter). */
+const TIME_FILTER_DRAFT = /FROM topups WHERE status = :status/;
 
 /** The save checks the mocks report for a draft: unreadable YAML, a time filter missing on topups, or an unmasked email. */
 function checksOf(body: DraftBody, application = "") {
@@ -260,8 +302,10 @@ function checksOf(body: DraftBody, application = "") {
   }
   // Enabled in Production (named, or by having no list): the backend's answer; otherwise it passes.
   if (prodUnbound(application) && (environments ?? ["prod"]).includes("prod")) return unboundReport(name);
+  // Enabled in UAT (named, or by having no list): the backend's warning (#25).
+  if (uatUnbound(application) && (environments ?? ["uat"]).includes("uat")) return unboundUatReport(name);
   const entity = body.entity ?? "";
-  if (/FROM topups WHERE status = :status/.test(entity)) return timeFilterReport(name);
+  if (TIME_FILTER_DRAFT.test(entity)) return timeFilterReport(name);
   if (/SELECT customer_email/.test(entity)) return piiReport(name);
   return passingReport(name);
 }
@@ -280,6 +324,7 @@ function cardRun(id: string, request: StartRun, running: boolean): Run {
   const value = request.value;
   if (identifier === "email") return ambiguousEmailRun(id, identifier);
   if (value === "VP00008807") return inactiveVisitorRun(id, identifier, value);
+  if (value === "VP00031207") return notConfiguredCardRun(id, identifier, value);
   if (value === "VP00000042") return skippedCardRun(id, identifier, value);
   if (value === "VP00000043") return stoppedCardRun(id, identifier, value);
   if (["VP00012931", "C204518", "C198220", "C177031"].includes(value)) {
@@ -462,8 +507,14 @@ export const handlers = [
 
   http.get("/api/applications/:application/entities/:entity/yaml", ({ params }) => {
     const application = String(params["application"]);
-    const found = entitiesOf(application).find((e) => e.entity === params["entity"]);
-    if (!found) return problem(404, "Not Found", "No such entity.");
+    const stored = entitiesOf(application).find((e) => e.entity === params["entity"]);
+    if (!stored) return problem(404, "Not Found", "No such entity.");
+    // mock-entity-joined-ledger: a lookup the entity graph can't edit, which it keeps as written (#167).
+    const ledger = stored.locations["ledger"];
+    const found =
+      localStorage.getItem("mock-entity-joined-ledger") !== null && ledger
+        ? { ...stored, locations: { ...stored.locations, ledger: { ...ledger, lookup: "SELECT e.account, e.amount FROM ledger_entries e JOIN accounts a ON a.id = e.account WHERE e.txn_id = :ledger_txn_id" } } }
+        : stored;
     const text = `${KEPT_COMMENT}\n${stringify(found, { lineWidth: 0 })}`;
     return json({ path: `${application}/entities/${found.entity}.yaml`, text });
   }),
@@ -499,12 +550,16 @@ export const handlers = [
     if (missing) return passwordMissingProblem(missing.connector, missing.environment);
     const failed = checksOf(body, application).checks.filter((c) => c.status === "fail");
     if (failed.length > 0) {
-      return problem(422, "Unprocessable Content", `${failed[0]?.check ?? "Probe"}: ${failed[0]?.message ?? ""}`, failed.map((c) => ({ field: c.location ? `${c.check}: ${c.location}` : c.check, check: c.check, location: c.location ?? null, message: c.message })));
+      if (application === "wallet" && TIME_FILTER_DRAFT.test(body.entity ?? "")) return answer(draftRunTimeFilter as Problem);
+      return refused(`/api/applications/${application}/probes/test-runs`, failed);
     }
     const production = applications.find((a) => a.name === application)?.environments.find((e) => e.name === body.environment)?.production;
     if (production && !body.investigation.reference) return problem(422, "Unprocessable Content", "A reference is required in Production.");
     const id = `run_${nextRun++}`;
-    polls.set(id, { seen: 0, request: { application, environment: body.environment, probe: `${DRAFT_PREFIX}draft`, value: body.value, investigation: body.investigation } });
+    // The entity graph's lookup: its generated Inspect probe, answered from the draft entity sent.
+    const sample = /^kind: inspect$/m.test(body.probe) && /^probe: \S+_sample$/m.test(body.probe) && body.entity ? body.entity : undefined;
+    if (sample && RUN_LIMIT_ONCE.delete(body.value)) return problem(429, "Too Many Requests", "Too many runs at once: at most 4 in flight. Try again when one finishes.");
+    polls.set(id, { seen: 0, request: { application, environment: body.environment, probe: `${DRAFT_PREFIX}draft`, value: body.value, investigation: body.investigation }, ...(sample ? { sample } : {}) });
     return json({ id, status: "running" }, { status: 202, headers: { Location: `/api/runs/${id}` } });
   }),
 
@@ -515,22 +570,34 @@ export const handlers = [
     const entity = String(params["entity"]);
     const body = (await request.json()) as SaveEntity;
     if (!applications.some((a) => a.name === application)) return problem(404, "Not Found", "No such application.");
-    if ([topUpEntity.entity, visitorEntity.entity].includes(entity)) {
-      return problem(422, "Unprocessable Content", `${application} already has an entity ${entity}: change it with one of its probes in the Probe editor`, [{ field: "entity", message: "choose a new name" }]);
-    }
-    const failures = entityFailures(application, body.entity);
-    if (failures.length > 0) {
-      return problem(422, "Unprocessable Content", `the draft does not pass its save checks: ${failures[0]?.message ?? ""}`, failures);
-    }
+    const refusal = entityRefusal(application, body.entity);
+    if (refusal) return answer(refusal);
+    const broken = brokenBy(application, entity, body.entity, body.probes ?? {});
+    if (broken.length > 0) return refused(`/api/applications/${application}/entities/${entity}`, broken);
     const path = `${application.replace(/_/g, "-")}/entities/${entity}.yaml`;
     const report = { ...passingReport(null), entity };
+    // As the backend: an entity that exists is previewed against its file's hash (#161).
+    const exists = entitiesOf(application).some((e) => e.entity === entity);
+    const written = body.base !== undefined && body.base !== null;
+    // Probes fixed in the same change (#174): each must exist and be this entity's.
+    const sent = Object.entries(body.probes ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    const known = application === "wallet" ? walletProbes : application === "card_access" ? cardAccessProbes : [];
+    const unknown = sent.find(([name]) => !known.some((p) => p.name === name && p.entity === entity));
+    if (unknown) return problem(422, "Unprocessable Content", `${application} has no probe ${unknown[0]} to save with entity ${entity}`);
+    const diffOf = (file: string, text: string) => `--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n${text.split("\n").map((l) => `+${l}`).join("\n")}`;
+    const probeChanges = sent.map(([name, text]) => {
+      const file = `${application.replace(/_/g, "-")}/probes/${name}.yaml`;
+      return { path: file, diff: diffOf(file, text), base: `sha256:mock-probe-${name}`, after: `sha256:mock-probe-${name}-after`, written };
+    });
     return json({
       path,
-      diff: `--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n${body.entity.split("\n").map((l) => `+${l}`).join("\n")}`,
-      base: "absent",
+      diff: diffOf(path, body.entity),
+      // With probes, one base covers every file, as the backend's does.
+      base: sent.length > 0 ? `sha256:mock-change-${entity}` : exists ? `sha256:mock-entity-${entity}` : "absent",
       after: "sha256:mock-entity-after",
-      written: body.base !== undefined && body.base !== null,
+      written,
       report,
+      probe_changes: probeChanges,
     });
   }),
 
@@ -542,9 +609,7 @@ export const handlers = [
     if (!knownEnvironment(application, body.environment)) return problem(404, "Not Found", "No such environment.");
     const report = checksOf(body, application);
     const failed = report.checks.filter((c) => c.status === "fail");
-    if (failed.length > 0) {
-      return problem(422, "Unprocessable Content", `${failed[0]?.check ?? "Probe"}: ${failed[0]?.message ?? ""}`, failed.map((c) => ({ field: c.location ? `${c.check}: ${c.location}` : c.check, check: c.check, location: c.location ?? null, message: c.message })));
-    }
+    if (failed.length > 0) return refused(`/api/applications/${application}/probes/${probe}`, failed);
     const production = applications.find((a) => a.name === application)?.environments.find((e) => e.name === body.environment)?.production === true;
     // As the backend does: a plan that cannot be read only warns in the preview.
     const planNotRun = {
@@ -831,7 +896,10 @@ export const handlers = [
     const environment = query.get("environment") ?? "";
     const neverImported =
       notImportedHere(application, environment) ||
-      (application === UNIMPORTED.application && connector === UNIMPORTED.connector && environment === UNIMPORTED.environment);
+      (localStorage.getItem("mock-wallet-uat-unimported") !== null &&
+        application === UNIMPORTED.application &&
+        connector === UNIMPORTED.connector &&
+        environment === UNIMPORTED.environment);
     const found =
       imported.get(importKey(application, connector, environment)) ??
       (neverImported
@@ -894,6 +962,10 @@ export const handlers = [
     }
     const id = `run_${nextRun++}`;
     const environment = applications.find((a) => a.name === body.application)?.environments.find((e) => e.name === body.environment);
+    // In Production a probe never runs with a location unbound (#25), as the backend refuses it.
+    if (environment?.production && body.value === "VP00031207") {
+      return problem(422, "Unprocessable Entity", "the probe cannot run in Production: cards.controller (door_controller_api) has no binding here; in Production every location must be bound");
+    }
     if (environment?.production && !body.investigation.reference) {
       return problem(422, "Unprocessable Content", "A reference is required in Production.");
     }
@@ -973,7 +1045,9 @@ export const handlers = [
     const query = new URL(request.url).searchParams;
     const wallet = query.get("application") === "wallet" && query.get("environment") === "uat";
     const page = query.get("before") === "page-2" ? 1 : 0;
-    const runs = wallet ? (walletRunPages[page] ?? []) : [];
+    // As the server: drafts' test runs only when asked for (#164).
+    const drafts = query.get("drafts") === "true";
+    const runs = (wallet ? (walletRunPages[page] ?? []) : []).filter((run) => drafts || !run.draft);
     return json({ runs, next: wallet && page === 0 ? "page-2" : null });
   }),
 
@@ -986,7 +1060,7 @@ export const handlers = [
     polls.set(id, { ...poll, seen: poll.seen + 1 });
     const running = poll.seen < POLLS_BEFORE_FINISHED;
     const { request } = poll;
-    const run = runFor(id, request, running);
+    const run = poll.sample ? sampleRun(id, poll.sample, request.value, running) : runFor(id, request, running);
     const matches = piiKey() ? [...(run.matches ?? [])].sort((a, b) => a.subject.localeCompare(b.subject)).map(masked) : run.matches;
     return json(masked({
       ...run,
@@ -1064,17 +1138,12 @@ export const handlers = [
       return json({ id: step, run: again, result: null });
     }
     if (step !== "check-outbox") return problem(422, "Unprocessable Content", "this step is copy only: not reviewed yet");
-    if (id === "run_scan") {
-      return problem(422, "Unprocessable Content", "this step cannot run: Table Scan: the lookup would read all of outbox_events. Index the column it filters on, or look rows up by a key");
-    }
+    if (id === "run_scan") return answer(stepPlanScan as Problem);
     let warnings: string[] = [];
     if (id === "run_noplan") {
-      if (!body.run_without_plan_check) {
-        // As the backend refuses it: the field run_without_plan_check is what the web acts on (#108).
-        const why = "plan checks could not run in prod (index use not checked: the connection was refused); to run without plan check, confirm it: that is recorded in the audit";
-        return problem(422, "Unprocessable Content", why, [{ field: "run_without_plan_check", message: why }]);
-      }
-      warnings = ["index use not checked: the connection was refused"];
+      // The backend's refusal: the field run_without_plan_check is what the web acts on (#108).
+      if (!body.run_without_plan_check) return answer(stepPlanNotRun as Problem);
+      warnings = ["index use not checked: wallet_db has no binding in prod"];
     }
     const plain = outboxResult(warnings);
     // As the backend: a PII key, pasted for this step, is masked in what is kept and returned.

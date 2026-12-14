@@ -5,7 +5,7 @@ Every lookup the probe can run is checked: its entity's location lookups and fal
 (fan-out included) and each identifier's resolution lookup.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 import yaml
@@ -20,8 +20,10 @@ from probeowl.checks.sql_shape import (
     time_bound,
 )
 from probeowl.connectors.rest import build_request
+from probeowl.engine.expressions import fields_used
 from probeowl.engine.identifiers import MAX_MATCH_ROWS, resolution_lookup
 from probeowl.engine.locations import DEFAULT_MAX_ROWS, rows_read
+from probeowl.engine.masking import Masked, is_rest, masked_fields
 from probeowl.engine.runner import check_probe
 from probeowl.errors import ConfigError, GuardViolation
 from probeowl.guards.dialects import RULES_BY_CONNECTOR_TYPE, DialectRules
@@ -106,16 +108,23 @@ def draft_checks(
         return entity, [_fail("Connectors", f"no connector named {', '.join(unknown)}")]
     checks = [_expectations(probe, entity), *_environments(app, probe, entity)]
     if draft_entity is not None:
-        checks += _other_probes(app, probe, draft_entity)
+        others = _probes_on(app, draft_entity, {}, skip=probe.probe)
+        checks += [c for c in others if c.status is CheckStatus.FAIL]
     return entity, checks + _entity_checks(app, entity)
 
 
-def entity_checks(app: LoadedApplication, entity: Entity) -> list[SaveCheck]:
-    """Every check that needs no database, of an entity saved on its own, with no probe yet."""
+def entity_checks(
+    app: LoadedApplication, entity: Entity, edited: Mapping[str, Probe] | None = None
+) -> list[SaveCheck]:
+    """Every check that needs no database, of an entity saved without a probe open, new or changed.
+
+    An entity that exists is checked with each of its probes, as they would read it. edited: the
+    probes saved with it, by name, checked as sent in place of their files.
+    """
     unknown = sorted({using for _, using in _locations(entity) if using not in app.connectors})
     if unknown:
         return [_fail("Connectors", f"no connector named {', '.join(unknown)}")]
-    return _entity_checks(app, entity)
+    return _probes_on(app, entity, edited or {}) + _entity_checks(app, entity)
 
 
 def folder_failures(app: LoadedApplication) -> list[str]:
@@ -176,6 +185,23 @@ def read_step_problems(app: LoadedApplication, statement: Statement) -> list[str
     return [*_time_problems(statement, tables), *_unmasked(statement, tables)]
 
 
+def unbound_warnings(app: LoadedApplication) -> list[str]:
+    """Probes enabled outside Production where a location has no binding: for owl check.
+
+    Not an error (#25): the location is Not configured there, and the checks that read it are
+    not applicable. In Production the same is an error, refused when loading.
+    """
+    found: list[str] = []
+    for name, probe in sorted(app.probes.items()):
+        entity = app.entities.get(probe.entity)
+        if entity is None:
+            continue
+        for check in _environments(app, probe, entity):
+            if check.status is CheckStatus.WARN:
+                found.append(f"{app.application.application}: probe {name}: {check.message}")
+    return found
+
+
 def pii_key_warnings(app: LoadedApplication) -> list[str]:
     """For owl check: each entity whose key is PII, so its runs show it masked (#66)."""
     return [
@@ -184,6 +210,64 @@ def pii_key_warnings(app: LoadedApplication) -> list[str]:
         for name, entity in sorted(app.entities.items())
         if entity.identifiers[entity.root_key].pii
     ]
+
+
+def unexposed_warnings(app: LoadedApplication) -> list[str]:
+    """For owl check: REST fields the configuration uses that are masked, as not exposed.
+
+    A REST location shows only the fields it exposes. A compare field outside them is compared by
+    fingerprint, and a probe that reads one shows it masked when it fails. Listing such a field in
+    mask says it is meant to be masked, and the warning goes.
+    """
+    found: list[str] = []
+    for entity_name, entity in sorted(app.entities.items()):
+        reads = _probe_reads(app, entity_name)
+        for name, location in _all_locations(entity):
+            if not is_rest(location, app.rest_connectors):
+                continue
+            meant = Masked(masked_fields(entity, location, app.rest_connectors).fields)
+            shown = {f.lower() for f in location.exposes}
+            uses: dict[str, list[str]] = {}
+            for field in location.compare:
+                uses.setdefault(field, []).append("compared by fingerprint")
+            for probe, field in reads.get(name, []):
+                uses.setdefault(field, []).append(f"probe {probe} shows it masked")
+            masked = [
+                f"{field} ({'; '.join(sorted(set(why)))})"
+                for field, why in sorted(uses.items())
+                if field.split(".")[0].lower() not in shown and field not in meant
+            ]
+            if masked:
+                found.append(
+                    f"{app.application.application}: {entity_name}.{name} is a REST location, "
+                    f"which shows only the fields it exposes; masked: {', '.join(masked)}; "
+                    "add them to exposes to show them, or to mask to keep them masked"
+                )
+    return found
+
+
+def _all_locations(entity: Entity) -> Iterator[tuple[str, Location | FanOutLocation]]:
+    for name, location in entity.locations.items():
+        yield name, location
+        yield from location.each.items()
+
+
+def _probe_reads(app: LoadedApplication, entity: str) -> dict[str, list[tuple[str, str]]]:
+    """For each location of the entity, the (probe, field) pairs its probes' expressions read."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    for probe_name, probe in sorted(app.probes.items()):
+        if probe.entity != entity:
+            continue
+        try:
+            steps = check_probe(probe, app.entities[entity])
+        except ConfigError:
+            continue  # owl check reports it as an error
+        for step in steps:
+            nodes = [*([step.when[1]] if step.when else []), *(node for _, node in step.expect)]
+            for node in nodes:
+                for location, field in fields_used(node):
+                    found.setdefault(location, []).append((probe_name, field))
+    return found
 
 
 def rule_warnings(app: LoadedApplication, entity: Entity) -> list[str]:
@@ -215,16 +299,26 @@ def _entity_checks(app: LoadedApplication, entity: Entity) -> list[SaveCheck]:
     ]
 
 
-def _other_probes(app: LoadedApplication, probe: Probe, entity: Entity) -> list[SaveCheck]:
+def _probes_on(
+    app: LoadedApplication,
+    entity: Entity,
+    edited: Mapping[str, Probe],
+    skip: str | None = None,
+) -> list[SaveCheck]:
     # An entity is shared: saving it must not break the probes not being edited, which would
-    # stop owl serve from loading at its next start.
+    # stop owl serve from loading at its next start. Each failure or warning names its probe.
+    # edited: probes saved with the entity, checked as sent in place of their files. skip: the
+    # probe open in the editor, which it checks on its own. No location or environment: an
+    # editor reads those fields as being about the probe it has open.
+    loaded = {name: p for name, p in app.probes.items() if p.entity == entity.entity}
     found = []
-    for other in app.probes.values():
-        if other.entity != entity.entity or other.probe == probe.probe:
+    for name, other in sorted({**loaded, **edited}.items()):
+        if name == skip:
             continue
         for check in (_expectations(other, entity), *_environments(app, other, entity)):
-            if check.status is CheckStatus.FAIL:
-                found.append(_fail(check.check, f"probe {other.probe}: {check.message}"))
+            if check.status is not CheckStatus.PASS:
+                message = f"probe {name}: {check.message}"
+                found.append(SaveCheck(check=check.check, status=check.status, message=message))
     return found
 
 
@@ -389,18 +483,32 @@ def _environments(app: LoadedApplication, probe: Probe, entity: Entity) -> list[
         ]
     found = []
     for environment in probe.environments or list(known):
+        production = known[environment].production
         for name, using in sorted(set(_locations(entity))):
             if environment in getattr(app.connectors.get(using), "environments", {}):
                 continue
             # One per location, with its location and environment: an editor reads these fields,
-            # never the message, to leave that environment out of the probe.
+            # never the message, to leave that environment out of the probe. In Production it
+            # refuses the save; elsewhere the location is Not configured there, and says so (#25).
+            if production:
+                status = CheckStatus.FAIL
+                message = (
+                    f"enabled in {environment}, where {name} ({using}) has no binding; "
+                    f"bind {using} in {environment} or leave {environment} out of the probe's "
+                    "environments"
+                )
+            else:
+                status = CheckStatus.WARN
+                message = (
+                    f"enabled in {environment}, where {name} ({using}) has no binding: it is "
+                    f"Not configured there, and the checks that read it are not applicable; "
+                    f"bind {using} in {environment} to check it"
+                )
             found.append(
                 SaveCheck(
                     check="Environments",
-                    status=CheckStatus.FAIL,
-                    message=f"enabled in {environment}, where {name} ({using}) has no binding; "
-                    f"bind {using} in {environment} or leave {environment} out of the probe's "
-                    "environments",
+                    status=status,
+                    message=message,
                     location=name,
                     environment=environment,
                 )

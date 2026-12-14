@@ -22,13 +22,27 @@ comments.
 ## New entity
 
 A probe checks one entity, so the first probe of a new subject type starts with **New entity…**.
-It builds the entity from the tables imported in the environment chosen in the top bar, on any SQL
-connector of the application, and reads no data. Import a connector's schema first, with
-**Import from replica** on the [Tables](tables.md) screen.
+It opens the **entity graph**: the entity drawn as boxes (its locations) and arrows (the keys
+between them), built from the tables imported in the environment chosen in the top bar, on any SQL
+connector of the application. Import a connector's schema first, with **Import from replica** on
+the [Tables](tables.md) screen. The graph opens in the application's first environment that isn't
+Production.
 
-1. **Name**: the entity's id, title and owning team.
-2. **Root table**: the table one subject is a row of. Its primary key becomes the root key, which
-   you can rename. A key named just `id` becomes `<entity>_id`.
+1. **Root table**: the table one subject is a row of. The entity's id comes from its name, and its
+   primary key becomes the root key; you can change either. A key named just `id` becomes
+   `<entity>_id`.
+2. **Sample**: one real subject's ID, usually its root key, though any identifier works. Every box
+   shows its outcome on the sample, Found, Missing or Blocked with the reason, so a location that
+   doesn't find the subject shows before any probe is written. **Last check** sums the boxes up.
+
+    Outside Production the save checks run after each change, and once they pass the sample is
+    looked up again, one lookup at a time. In Production nothing is read as you edit: the save checks,
+    which read query plans, and the lookup run only when you press **Check sample**, with a reason
+    and a reference, asked once per browser session. **Create** runs the save checks too. A draft
+    failing a check is never looked up. Each lookup is a draft test run: it goes through
+    every guard, kill switches and circuit breakers included, masks what it reads, and is stored and
+    audited. The **Runs** screen hides draft runs unless **Show draft runs** is ticked.
+
 3. **Locations**: the other places the subject's data lives. **Follow a key** offers the tables,
    on any connector, that share a key with a location you've added:
     - a column the catalog links to another table (`links_to`), in either direction;
@@ -41,21 +55,54 @@ connector of the application, and reads no data. Import a connector's schema fir
     one record; otherwise it's `many`, with `max_rows: 100`, or the connector's row ceiling if
     that's lower. You choose the columns each location selects.
 
-    Every location runs the save checks as soon as it's added, and a failure shows on that
-    location, with its fix where the wizard knows one. The usual one: a Transaction, Log or Audit
-    table may only be read by a key or within a time window, so `cards` read by
-    `visitor_profile_id` fails until the catalog calls that column a link. **Mark
-    cards.visitor_profile_id as a link to visitor_profile.id** previews that change to
-    `catalog.yaml`, and **Confirm in catalog.yaml** writes it, as the [Tables](tables.md) screen
-    would. A failing location is never left out: fix it or remove it yourself.
+    Outside Production every location runs the save checks as soon as it's added, and a failure shows on that
+    location. A fix the catalog needs shows on the location's box, as **Fix**; select the box and
+    its panel says what's wrong and what the fix writes to `catalog.yaml`. There are two:
+    - **A missing link.** A Transaction, Log or Audit table may only be read by a key or within a
+      time window, so `cards` read by `visitor_profile_id` fails until the catalog calls that column
+      a link. **Mark visitor_profile_id as a link** fixes it.
+    - **A missing label.** A table that isn't in `catalog.yaml` yet, but has a label suggested from
+      its import, offers it, such as **Confirm label: Master**. The table is read either way, but
+      none of the catalog's rules hold it until it has a label.
+
+    The fix's button previews the change to `catalog.yaml`, and **Confirm in catalog.yaml** writes
+    it, as the [Tables](tables.md) screen would. A failing location is never left out: fix it or
+    remove it yourself.
 4. **Identifiers**: what else can find a subject. Unique columns of a location keyed by the root
    key, such as `cards.card_id`, are ticked for you, with the reason. A unique column the catalog
    marks as PII, such as an email, is offered but not ticked; if you tick it, it's marked PII, so
-   it stays masked. A pattern is optional. Only locations keyed by the root key are offered, since
-   a value found there leads to its subject.
-5. **Preview**: the YAML, then **Check** runs every save check on it, the index check included,
-   and shows the new file as a diff. **Create** writes it.
+   it stays masked. Only locations keyed by the root key are offered, since a value found there
+   leads to its subject.
 
-The wizard only creates entities. To change one, open one of its probes and edit its **Entity
-YAML**, so the probes are checked with it. REST locations are written by hand: see
-[Writing probes](../writing-probes.md#2-locations-where-its-data-lives).
+    A pattern is optional. Once the sample is looked up, each identifier suggests one from the
+    sample's value: `tp_91f2c7` suggests `^tp_[0-9a-z]{6}$`, and `VP00012931` suggests `^VP\d{8}$`.
+    **Use** sets it. A pattern you write is checked against the sample's value. A PII identifier
+    never gets a suggestion: its value is masked in every result.
+5. **Create**: runs every save check on the entity, the index check included, and shows the new
+   file as a diff. **Write** writes it. **Write a probe for \<entity\>** then starts its first
+   probe, a Validate one. Once that probe is saved, **Validate on the sample** opens Validate on
+   the sample, filled in; it runs when you give a reason and press **Validate**. The sample is kept
+   for this browser session only, never in a file or a link.
+
+Below 1024 px, and for screen readers at any width, the graph is an outline: the same boxes as
+nested lists in key order. In the graph, the arrow keys follow the keys between boxes.
+
+### Change an entity in the graph
+
+An entity that exists opens in the same graph: **Open \<entity\> in the entity graph** in the
+Probe editor, or on New entity when the id you type is taken. Its root table, id and root key are
+fixed; everything else changes as it would on a new one, looked up against a sample as you go.
+
+- **Saving writes only what changed** into the entity's file. Comments, and keys the graph doesn't
+  set, such as `compare`, `mask`, `fallback` or `healthy_sample`, stay as they are. A lookup whose
+  text didn't change stays exactly as written, line breaks included; one that changed and is longer
+  than a line is written as a block (`>`, or `|` if it was one), with `FROM` on its own line.
+- **A location the graph can't edit is kept as written**, such as a lookup with a join or a time
+  window, or one with `cardinality: optional`. Its box says why. It is looked up like the others
+  and saved unchanged; change it in a probe's **Entity YAML**.
+- **Probes the change breaks** are listed under **Probes this change breaks**, each with what fails
+  and its YAML to fix there. **Save** previews every file, and **Write** writes them all or none,
+  each recorded in the audit as part of one change.
+
+To change the root key, or a location kept as written, open one of its probes and edit its
+**Entity YAML**, so the probes are checked with it.

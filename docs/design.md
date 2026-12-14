@@ -68,6 +68,8 @@ One word per idea, used the same way in the UI, the YAML and conversation. The f
 | Key graph | How locations get their keys from each other (`key_from`). |
 | Cardinality | How many records a location should return: one, optional, or many. |
 | Fan-out | A lookup repeated for each row of a many location, capped by `max_fanout`. |
+| Entity graph | An entity drawn as boxes (its locations) and arrows (the keys they take), built against a sample. |
+| Sample | One real subject an entity is built against in the entity graph; its ID is the sample ID. Not a healthy sample. |
 
 **Probes**
 
@@ -97,7 +99,7 @@ One word per idea, used the same way in the UI, the YAML and conversation. The f
 | Blocked | Its key could not be resolved because an earlier location failed. |
 | Ambiguous | More records than its cardinality allows, or an identifier matching several subjects. |
 | Stale | Replica lag is longer than the window, so "missing" cannot be trusted. |
-| Not configured | The connector has no binding in this environment. |
+| Not configured | The connector has no binding in this environment. Its expectations are skipped as not applicable, and the run stays Passed with a note; `--strict` makes that exit 2. |
 | Evidence | The exact query, parameters, guards applied and raw result behind an outcome. |
 | Offender | A record a health probe flagged. |
 | Limited follow-up | The cap on how many offenders a scheduled run follows up: 5 per run, 100 per day. |
@@ -373,7 +375,7 @@ The platform holds read access to every production system, so it must be the mos
 - **Read-only by construction.** DB connectors use read-only roles on replicas; API connectors allow only GET and declared search endpoints. No write path exists in the engine.
 - **Parameterised lookups only.** Keys are bound as parameters, never interpolated into SQL or log queries, so a pasted ID cannot become an injection.
 - **Secrets in a vault.** Configs reference `vault://` paths; the runner fetches credentials at run time and never returns them.
-- **Field masking.** Each location declares sensitive fields (email, phone, card data); results show masked values unless the viewer's role allows more.
+- **Field masking.** Each location declares sensitive fields (email, phone, card data); a REST location declares instead what may be shown, in `exposes`, and every other field of its answer is masked. Results show masked values unless the viewer's role allows more.
 - **Access by entity and connector.** Support can run `topup_completed`; only payments engineers see raw ledger rows; nobody runs free-form queries on `ledger_db` without approval.
 - **Audit everything.** Every run stores who ran it, which IDs, which connectors, and what was returned (masked).
 - **Load guardrails.** Statement timeouts, row caps, rate budgets per connector, and a global kill switch.
@@ -432,6 +434,13 @@ Guardrails for switching:
 - The environment is part of every run, run link, audit record and Jira draft.
 - Production is shown on a red banner on every screen; switching environment clears the current result.
 - A location whose connector has no binding in the chosen environment shows `Not configured`, not `Missing`.
+  Locations keyed from it are Blocked. The expectations that read it are skipped as not applicable,
+  and the run stays Passed when nothing else failed or went unchecked, with a note on screen and in
+  the CLI: "N checks not applicable in <env>: <connector> has no binding here". With `--strict`,
+  `owl validate` and `owl inspect` exit 2 for that instead. `owl check` and the probe editor warn
+  rather than refuse. In Production it stays an error: the probe can't be saved, `owl serve`
+  won't load it, and a run is refused, so a Production result never looks complete with a
+  system missing (#25, decided 2026-11-22).
 - Secrets and access are separate per environment: a UAT credential can never reach production.
 
 ## Investigation audit

@@ -78,6 +78,11 @@ class LoadedApplication:
     runbooks: dict[str, Runbook] = field(default_factory=dict)
     entity_paths: dict[str, Path] = field(default_factory=dict)  # the file each entity came from
 
+    @property
+    def rest_connectors(self) -> frozenset[str]:
+        """The names of its REST connectors: their locations show only the fields they expose."""
+        return frozenset(n for n, c in self.connectors.items() if isinstance(c, RestConnector))
+
 
 def check_folder(root: Path) -> CheckReport:
     """Check every YAML file under root."""
@@ -288,7 +293,7 @@ def _check_masking(
 def _check_probe_environments(
     app: _App, path: Path, probe: Probe, entity: Entity, report: CheckReport
 ) -> None:
-    # A run is refused where a location has no binding, so say so before anyone tries.
+    # In Production a run is refused where a location has no binding: say so before anyone tries.
     known = app.application.environments
     for name in probe.environments or []:
         if name not in known:
@@ -299,7 +304,8 @@ def _check_probe_environments(
         for child, fan_out in location.each.items()
     ]
     for environment in probe.environments or list(known):
-        if environment not in known:
+        # Outside Production such a location is Not configured, and owl check warns (#25).
+        if environment not in known or not known[environment].production:
             continue
         for location, connector in locations:
             if connector in app.bound_in and environment not in app.bound_in[connector]:

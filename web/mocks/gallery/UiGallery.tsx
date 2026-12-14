@@ -15,6 +15,7 @@ import {
   type BadgeTone,
   type Column,
 } from "../../src/ui";
+import { GraphGallery } from "./GraphGallery";
 
 // Every component of web/src/ui on one page, for e2e/ui-rules.spec.ts (#130). Mock builds only:
 // main.tsx renders it at /ui-gallery. ?theme=light, dark or system sets the page's theme.
@@ -81,7 +82,8 @@ export function UiGallery() {
             <Field id="any-id" label="Any ID" help="Accepts any identifier of a top-up" error={showError ? "Enter an identifier" : undefined}>
               <Input placeholder="a topup_id or another identifier" />
             </Field>
-            <Field id="reference" label="Reference">
+            {/* Help that wraps to two lines at four columns: its row must not push the other fields' controls down. */}
+            <Field id="reference" label="Reference" help="The ticket or case this run is for, recorded with the run in the audit">
               <Input defaultValue="WALLET-482" />
             </Field>
           </FormGrid>
@@ -156,6 +158,8 @@ export function UiGallery() {
           </nav>
         </Sheet>
       </Card>
+
+      <GraphGallery />
     </main>
   );
 }

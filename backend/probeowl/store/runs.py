@@ -4,7 +4,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, and_, delete, insert, or_, select, update
+from sqlalchemy import Connection, and_, delete, insert, not_, or_, select, update
 
 from probeowl.errors import NotFoundError
 from probeowl.model.run import (
@@ -16,6 +16,7 @@ from probeowl.model.run import (
     InvestigationRecord,
     LocationResult,
     Match,
+    NotApplicable,
     Run,
     RunSummary,
 )
@@ -79,6 +80,7 @@ def get_run(conn: Connection, workspace_id: str, run_id: str) -> Run:
             result=r.result,
             detail=r.detail,
             caveat=r.caveat,
+            not_applicable=bool(r.not_applicable),
         )
         for r in conn.execute(
             select(expectation_results).filter_by(**child).order_by(expectation_results.c.seq)
@@ -105,6 +107,7 @@ def get_run(conn: Connection, workspace_id: str, run_id: str) -> Run:
         ),
         warnings=row.warnings or [],
         caveat=row.caveat,
+        not_applicable=[NotApplicable(**item) for item in row.not_applicable or []],
         status=row.status,
         skip_reason=row.skip_reason,
         stop_reason=row.stop_reason,
@@ -143,6 +146,7 @@ def _run_row(run: Run) -> dict[str, Any]:
         "skip_reason": run.skip_reason,
         "stop_reason": run.stop_reason,
         "caveat": run.caveat,
+        "not_applicable": [item.model_dump(mode="json") for item in run.not_applicable] or None,
         "actor_kind": run.actor.kind.value,
         "actor_name": run.actor.name,
         "actor_on_behalf_of": run.actor.on_behalf_of,
@@ -209,11 +213,14 @@ def list_runs(
     environment: str,
     before: tuple[datetime, str] | None,
     limit: int,
+    *,
+    drafts: bool = True,
 ) -> list[RunSummary]:
     """Runs in one application and environment, newest first, starting after before.
 
     Healthy-comparison candidates are left out: each is shown on the run it was compared with.
     before is (started_at, id) of the last run already listed; the id breaks ties.
+    drafts: False leaves out drafts' test runs, here so that a page is full and its cursor right.
     """
     query = select(runs).where(
         runs.c.workspace_id == workspace_id,
@@ -221,6 +228,8 @@ def list_runs(
         runs.c.environment == environment,
         runs.c.healthy_for.is_(None),
     )
+    if not drafts:
+        query = query.where(not_(runs.c.probe_version.startswith(DRAFT_VERSION_PREFIX)))
     if before is not None:
         at, run_id = before
         query = query.where(

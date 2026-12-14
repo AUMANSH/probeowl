@@ -139,18 +139,33 @@ def get_entity(application: str, entity: str, http: Request) -> Entity:
     responses=_problems(404, 409, 422),
 )
 def save_entity(application: str, entity: str, body: SaveEntity, http: Request) -> EntityChange:
-    """Save a new entity into its own YAML file in the folder owl serve loaded.
+    """Save an entity, new or existing, into its own YAML file in the folder owl serve loaded.
 
     As a probe's save: first without `base`, nothing is written and the response is the change
     and the save checks' report, plans included; then with that `base` to write exactly that
-    change. An entity failing a save check is a 422 and is never written; 409 if the file
-    changed in between. Only a new entity: one that exists is changed with one of its probes,
-    so that they are checked together. Never commits or pushes; audited.
+    change. An entity that exists is checked with each of its probes, each finding naming its
+    probe. An entity failing a save check is a 422 and is never written; 409 if the file
+    changed in between. A new entity gets its own file in its application's entities folder.
+    Never commits or pushes; audited.
+
+    With `probes`, the probes of the entity it would break are saved with it, as one change:
+    each is checked against the new entity as sent, the others as they are. One `base` covers
+    every file, every file is written or none is, and each file is audited with one change id.
     """
     saved = _writes(http).save_entity(
-        application, entity, body.entity, body.environment, body.base, body.save_without_plan_check
+        application,
+        entity,
+        body.entity,
+        body.environment,
+        body.base,
+        body.save_without_plan_check,
+        body.probes,
     )
-    return EntityChange(**(asdict(saved.change) | {"base": saved.base}), report=saved.report)
+    return EntityChange(
+        **(asdict(saved.change) | {"base": saved.base}),
+        report=saved.report,
+        probe_changes=[CatalogChange(**asdict(c)) for c in saved.probe_changes],
+    )
 
 
 @router.get("/applications/{application}/probes", tags=["probes"], responses=_problems(404))
@@ -518,18 +533,24 @@ def search_everything(
 
 @router.get("/runs", tags=["runs"], responses=_problems(404, 422))
 def list_recent_runs(
-    application: str, environment: str, http: Request, before: str | None = None
+    application: str,
+    environment: str,
+    http: Request,
+    before: str | None = None,
+    drafts: bool = False,
 ) -> RunList:
     """Runs in one application and environment, newest first, 50 at a time.
 
-    Each opens with GET /api/runs/{id}. A draft's test run is marked draft. A healthy
+    Each opens with GET /api/runs/{id}. Drafts' test runs are left out unless drafts is true;
+    then each is marked draft. Every draft run is still stored and audited. A healthy
     comparison's candidates are left out: they show on the run they were compared with.
-    Identifiers that are PII stay masked. before: the next value of the previous page.
+    Identifiers that are PII stay masked. before: the next value of the previous page, asked
+    for with the same drafts.
     """
     app = _application(http, application)
     if environment not in app.application.environments:
         raise NotFoundError(f"{application} has no environment {environment}")
-    page, more = _runs(http).recent(application, environment, _before(before))
+    page, more = _runs(http).recent(application, environment, _before(before), drafts)
     redactor: Redactor = http.app.state.redactor
     shown = [
         run.model_copy(

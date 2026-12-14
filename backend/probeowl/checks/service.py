@@ -2,6 +2,7 @@
 """Check a draft probe, and prepare it for a test run. Nothing here saves a file."""
 
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from probeowl.checks.plans import PlanOpener, plan_checks
@@ -60,15 +61,27 @@ def check_entity(
     environment: str | None = None,
     plans: PlanOpener | None = None,
     columns: ColumnTypes | None = None,
+    probes: Mapping[str, str] | None = None,
 ) -> SaveCheckReport:
-    """Every save check of a new entity, saved without a probe; one that cannot be read fails."""
+    """Every save check of an entity saved without a probe open; one that cannot be read fails.
+
+    probes: the YAML of probes saved with it, by name, checked with it as sent.
+    """
     try:
         entity = parse_entity(entity_yaml)
     except ConfigError as err:
         return _report(
             None, None, [SaveCheck(check="Entity", status=CheckStatus.FAIL, message=str(err))]
         )
-    checks = entity_checks(app, entity)
+    edited: dict[str, Probe] = {}
+    for name, text in sorted((probes or {}).items()):
+        try:
+            edited[name] = parse_draft(text)
+        except ConfigError as err:
+            message = f"probe {name}: {err}"
+            failed = SaveCheck(check="Probe", status=CheckStatus.FAIL, message=message)
+            return _report(None, entity, [failed])
+    checks = entity_checks(app, entity, edited)
     if columns is not None and not _failed(checks, "Connectors"):
         checks += offset_checks(app, entity, columns)
     if plans is not None and not _failed(checks, "Connectors"):
@@ -97,12 +110,25 @@ def refuse_failures(report: SaveCheckReport) -> None:
     """RequestError naming each failed check, if any failed."""
     failures = [c for c in report.checks if c.status is CheckStatus.FAIL]
     if failures:
+        fields = _fields(failures)
         raise RequestError(
             f"the draft does not pass its save checks: {failures[0].message}",
-            {_field(c): c.message for c in failures},
-            {_field(c): c.location for c in failures if c.location},
-            {_field(c): c.check for c in failures},
+            {f: c.message for f, c in fields},
+            {f: c.location for f, c in fields if c.location},
+            {f: c.check for f, c in fields},
         )
+
+
+def _fields(failures: list[SaveCheck]) -> list[tuple[str, SaveCheck]]:
+    # One field each, even when two share a check and have no location, such as the
+    # Expectations of two probes broken by an entity's change: neither may hide the other.
+    seen: Counter[str] = Counter()
+    found = []
+    for check in failures:
+        field = _field(check)
+        seen[field] += 1
+        found.append((field if seen[field] == 1 else f"{field} ({seen[field]})", check))
+    return found
 
 
 def _report(probe: Probe | None, entity: Entity | None, checks: list[SaveCheck]) -> SaveCheckReport:

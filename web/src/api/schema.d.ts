@@ -107,13 +107,18 @@ export interface paths {
         get: operations["get_entity"];
         /**
          * Save Entity
-         * @description Save a new entity into its own YAML file in the folder owl serve loaded.
+         * @description Save an entity, new or existing, into its own YAML file in the folder owl serve loaded.
          *
          *     As a probe's save: first without `base`, nothing is written and the response is the change
          *     and the save checks' report, plans included; then with that `base` to write exactly that
-         *     change. An entity failing a save check is a 422 and is never written; 409 if the file
-         *     changed in between. Only a new entity: one that exists is changed with one of its probes,
-         *     so that they are checked together. Never commits or pushes; audited.
+         *     change. An entity that exists is checked with each of its probes, each finding naming its
+         *     probe. An entity failing a save check is a 422 and is never written; 409 if the file
+         *     changed in between. A new entity gets its own file in its application's entities folder.
+         *     Never commits or pushes; audited.
+         *
+         *     With `probes`, the probes of the entity it would break are saved with it, as one change:
+         *     each is checked against the new entity as sent, the others as they are. One `base` covers
+         *     every file, every file is written or none is, and each file is audited with one change id.
          */
         put: operations["save_entity"];
         post?: never;
@@ -396,9 +401,11 @@ export interface paths {
          * List Recent Runs
          * @description Runs in one application and environment, newest first, 50 at a time.
          *
-         *     Each opens with GET /api/runs/{id}. A draft's test run is marked draft. A healthy
+         *     Each opens with GET /api/runs/{id}. Drafts' test runs are left out unless drafts is true;
+         *     then each is marked draft. Every draft run is still stored and audited. A healthy
          *     comparison's candidates are left out: they show on the run they were compared with.
-         *     Identifiers that are PII stay masked. before: the next value of the previous page.
+         *     Identifiers that are PII stay masked. before: the next value of the previous page, asked
+         *     for with the same drafts.
          */
         get: operations["list_recent_runs"];
         put?: never;
@@ -1665,7 +1672,9 @@ export interface components {
         };
         /**
          * EntityChange
-         * @description A new entity's YAML file, and the save checks it passed.
+         * @description An entity's YAML file, new or existing, and the save checks it passed.
+         *
+         *     With probes, `base` covers every file and every change, and is what to confirm with.
          */
         EntityChange: {
             /**
@@ -1691,6 +1700,11 @@ export interface components {
             /** Written */
             written: boolean;
             report: components["schemas"]["SaveCheckReport"];
+            /**
+             * Probe Changes
+             * @description Each probe's change, in the order of their names, when probes were sent.
+             */
+            probe_changes?: components["schemas"]["CatalogChange"][];
         };
         /**
          * EnvironmentDraft
@@ -1787,6 +1801,12 @@ export interface components {
              * @description Why this result may not be final: it read a Missing record that carries a caveat.
              */
             caveat?: string | null;
+            /**
+             * Not Applicable
+             * @description Skipped because it reads a location whose connector has no binding in this environment (Not configured, or Blocked by one). It counts against nothing.
+             * @default false
+             */
+            not_applicable: boolean;
         };
         /**
          * ExpectationResult
@@ -1850,7 +1870,7 @@ export interface components {
             cardinality: components["schemas"]["Cardinality"];
             /**
              * Exposes
-             * @description Fields other locations and identifiers may use.
+             * @description Fields other locations and identifiers may use. REST locations: the only fields of the JSON response shown unmasked; every other field is masked in every result and in evidence.
              */
             exposes?: string[];
             /**
@@ -1860,7 +1880,7 @@ export interface components {
             pii?: string[];
             /**
              * Mask
-             * @description REST locations: fields of the JSON response masked in every result and in evidence, as dotted paths such as customer.email.
+             * @description REST locations: fields inside an exposed field masked in every result and in evidence, as dotted paths such as customer.email. A field not exposed is masked already; listing it here says it is meant to be.
              */
             mask?: string[];
             /**
@@ -1875,7 +1895,7 @@ export interface components {
             anchor_time?: string | null;
             /**
              * Compare
-             * @description REST locations: fields of the JSON response a healthy comparison shows. SQL locations mark compare columns in the table catalog instead.
+             * @description REST locations: fields of the JSON response a healthy comparison shows. A field that is not exposed, or is masked, is compared by fingerprint: same or different, never its value. SQL locations mark compare columns in the table catalog instead.
              */
             compare?: string[];
             /**
@@ -2279,7 +2299,7 @@ export interface components {
             cardinality: components["schemas"]["Cardinality"];
             /**
              * Exposes
-             * @description Fields other locations and identifiers may use.
+             * @description Fields other locations and identifiers may use. REST locations: the only fields of the JSON response shown unmasked; every other field is masked in every result and in evidence.
              */
             exposes?: string[];
             /**
@@ -2289,7 +2309,7 @@ export interface components {
             pii?: string[];
             /**
              * Mask
-             * @description REST locations: fields of the JSON response masked in every result and in evidence, as dotted paths such as customer.email.
+             * @description REST locations: fields inside an exposed field masked in every result and in evidence, as dotted paths such as customer.email. A field not exposed is masked already; listing it here says it is meant to be.
              */
             mask?: string[];
             /**
@@ -2304,7 +2324,7 @@ export interface components {
             anchor_time?: string | null;
             /**
              * Compare
-             * @description REST locations: fields of the JSON response a healthy comparison shows. SQL locations mark compare columns in the table catalog instead.
+             * @description REST locations: fields of the JSON response a healthy comparison shows. A field that is not exposed, or is masked, is compared by fingerprint: same or different, never its value. SQL locations mark compare columns in the table catalog instead.
              */
             compare?: string[];
             /**
@@ -2408,6 +2428,24 @@ export interface components {
             fields?: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+        };
+        /**
+         * NotApplicable
+         * @description A connector with no binding in the run's environment, and what that left unchecked.
+         */
+        NotApplicable: {
+            /** Connector */
+            connector: string;
+            /**
+             * Locations
+             * @description Its locations in this run, all Not configured.
+             */
+            locations: string[];
+            /**
+             * Checks
+             * @description The expectations skipped as not applicable.
+             */
+            checks: number;
         };
         /**
          * Outcome
@@ -2772,6 +2810,11 @@ export interface components {
              * @description Why the status may not be final, counting the Missing records that carry a caveat. The status itself is unchanged.
              */
             caveat?: string | null;
+            /**
+             * Not Applicable
+             * @description Connectors with no binding in this environment, outside Production: their locations are Not configured, and the expectations that read them are not applicable. A run with nothing else wrong stays Passed; owl's --strict exits 2.
+             */
+            not_applicable?: components["schemas"]["NotApplicable"][];
         };
         /**
          * RunList
@@ -3049,7 +3092,9 @@ export interface components {
         };
         /**
          * SaveEntity
-         * @description A new entity to save on its own. Without base: preview it. With it: write it.
+         * @description An entity, new or existing, to save: alone, or with probes it would otherwise break.
+         *
+         *     Without base: preview it. With it: write it.
          */
         SaveEntity: {
             /**
@@ -3058,13 +3103,20 @@ export interface components {
              */
             entity: string;
             /**
+             * Probes
+             * @description Probes of this entity edited with it, by name: each one's YAML, as in the editor. Each must already exist; every file is written or none is. Probes not sent are checked as they are.
+             */
+            probes?: {
+                [key: string]: string;
+            };
+            /**
              * Environment
              * @description Where plans are read for the index checks.
              */
             environment: string;
             /**
              * Base
-             * @description The base of the preview being confirmed. Omitted: nothing is written and the change is returned. Given: written only if the file and the change are still as they were then.
+             * @description The base of the preview being confirmed. Omitted: nothing is written and the change is returned. Given: written only if every file and every change are still as they were then.
              */
             base?: string | null;
             /**
@@ -4881,6 +4933,7 @@ export interface operations {
                 application: string;
                 environment: string;
                 before?: string | null;
+                drafts?: boolean;
             };
             header?: never;
             path?: never;

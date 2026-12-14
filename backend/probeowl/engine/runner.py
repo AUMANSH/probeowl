@@ -1,7 +1,7 @@
 # Author: @SaadZarook
 """Run one probe on one subject: read its locations, then test its expectations."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from difflib import get_close_matches
@@ -30,7 +30,7 @@ from probeowl.engine.locations import (
     read_locations,
     unreadable,
 )
-from probeowl.engine.masking import MASKED, mask_text, masked_fields
+from probeowl.engine.masking import MASKED, NOTHING_MASKED, Masked, mask_text, masked_fields
 from probeowl.errors import ConfigError
 from probeowl.model.entity import Entity
 from probeowl.model.probe import Probe
@@ -38,6 +38,7 @@ from probeowl.model.run import (
     ExpectationEvaluation,
     ExpectationResult,
     LocationResult,
+    NotApplicable,
     Outcome,
     RunStatus,
 )
@@ -56,6 +57,8 @@ class ProbeResult:
     status: RunStatus
     locations: list[LocationResult]
     expectations: list[ExpectationEvaluation]
+    # Connectors with no binding here, and the checks that left unchecked (#25).
+    not_applicable: list[NotApplicable]
 
 
 @dataclass(frozen=True)
@@ -139,8 +142,13 @@ def run_probe(
     deadline: float | None = None,
     replica_lag: Mapping[str, ReplicaLag] | None = None,
     caveat_unknown_lag: bool = False,
+    *,
+    rest_connectors: Collection[str],
 ) -> ProbeResult:
     """Run a probe on one subject. on_location sees each location as it is read.
+
+    rest_connectors: the names of the REST connectors, whose locations show only what they
+    expose. Required: left out, a REST answer would be shown whole.
 
     deadline: a time.monotonic() value; locations not read by then are Error.
     caveat_unknown_lag: in Production, a Missing record on a replica whose lag is unknown
@@ -149,15 +157,26 @@ def run_probe(
     steps = check_probe(probe, entity)  # before any lookup: a bad probe never runs
     bound = check_run(probe, entity, connectors)
     reads = read_locations(
-        entity, subject, bound, on_location, deadline, replica_lag, caveat_unknown_lag
+        entity,
+        subject,
+        bound,
+        rest_connectors,
+        on_location,
+        deadline,
+        replica_lag,
+        caveat_unknown_lag,
     )
     data = _Data(reads)
-    masked = {name: masked_fields(entity, loc) for name, loc in _all_locations(entity)}
+    masked = {
+        name: masked_fields(entity, loc, rest_connectors) for name, loc in _all_locations(entity)
+    }
     # A masked key can also be in a field of another name, such as an API's echo of it.
     hidden = frozenset().union(*(read.all_hidden_values() for read in reads.values()))
     expectations: list[ExpectationEvaluation] = []
     # The data skipped expectations could not use: read and absent, or not readable (#81).
+    # Data from a connector with no binding here is neither: such a check is not applicable.
     unusable: list[Unavailable] = []
+    not_applicable: list[str] = []
     for index, step in enumerate(steps):
         data.read.clear()
         skip_all, cause = _skip_reason(step, data)
@@ -165,20 +184,17 @@ def run_probe(
         for text, node in step.expect:
             if skip_all is not None:
                 caveat = _caveat(by_condition)
-                expectations.append(
-                    _evaluation(index, text, ExpectationResult.SKIP, skip_all, caveat)
-                )
-                if cause is not None:
-                    unusable.append(cause)
+                skipped = _evaluation(index, text, ExpectationResult.SKIP, skip_all, caveat)
+                expectations.append(_counted_against(skipped, cause, unusable, not_applicable))
                 continue
             data.read[:] = by_condition
             try:
                 passed = evaluate(node, data) is True
             except Unavailable as err:
-                unusable.append(err)
-                expectations.append(
-                    _evaluation(index, text, ExpectationResult.SKIP, str(err), _caveat(data.read))
+                skipped = _evaluation(
+                    index, text, ExpectationResult.SKIP, str(err), _caveat(data.read)
                 )
+                expectations.append(_counted_against(skipped, err, unusable, not_applicable))
                 continue
             caveat = _caveat(data.read)
             result = ExpectationResult.PASS if passed else ExpectationResult.FAIL
@@ -189,7 +205,40 @@ def run_probe(
         status=run_status(expectations, locations, unusable),
         locations=locations,
         expectations=expectations,
+        not_applicable=_not_applicable(entity, bound, not_applicable),
     )
+
+
+def _counted_against(
+    skipped: ExpectationEvaluation,
+    cause: Unavailable | None,
+    unusable: list[Unavailable],
+    not_applicable: list[str],
+) -> ExpectationEvaluation:
+    """A skipped expectation, marked not applicable when its cause is a connector not bound."""
+    if cause is None:
+        return skipped
+    if cause.not_configured is None:
+        unusable.append(cause)
+        return skipped
+    not_applicable.append(cause.not_configured)
+    return skipped.model_copy(update={"not_applicable": True})
+
+
+def _not_applicable(
+    entity: Entity, connectors: Mapping[str, Connector | None], checks: list[str]
+) -> list[NotApplicable]:
+    """Per connector with no binding here: its locations, and the checks they left unchecked."""
+    unbound = [name for name, connector in connectors.items() if connector is None]
+    return [
+        NotApplicable(
+            connector=name,
+            locations=[loc for loc, using in all_connectors(entity) if using == name],
+            checks=checks.count(name),
+        )
+        for name in sorted(unbound)
+        if any(using == name for _, using in all_connectors(entity))
+    ]
 
 
 def run_status(
@@ -216,28 +265,17 @@ def run_status(
 
 def check_run(
     probe: Probe, entity: Entity, connectors: Mapping[str, Connector | None]
-) -> dict[str, Connector]:
-    """Everything that can be checked before a run starts; ConfigError if it cannot run."""
+) -> dict[str, Connector | None]:
+    """Everything that can be checked before a run starts; ConfigError if it cannot run.
+
+    A connector given as None has no binding here: its locations will be Not configured (#25).
+    The run service refuses that in Production before it gets here.
+    """
     check_probe(probe, entity)
     for name, using in all_connectors(entity):
         if using not in connectors:
             raise ConfigError(f"location {name} uses connector {using}, which is not loaded")
-    return _bound(entity, connectors)
-
-
-def _bound(entity: Entity, connectors: Mapping[str, Connector | None]) -> dict[str, Connector]:
-    # A run is refused, not partly run, where a location's connector has no binding: its
-    # result would always be incomplete. owl check reports the same thing ahead of time.
-    unbound = [
-        f"{name} ({using})"
-        for name, using in all_connectors(entity)
-        if using in connectors and connectors[using] is None
-    ]
-    if unbound:
-        raise ConfigError(
-            f"the probe cannot run in this environment: {', '.join(unbound)} has no binding here"
-        )
-    return {name: c for name, c in connectors.items() if c is not None}
+    return dict(connectors)
 
 
 def _skip_reason(step: _Step, data: "_Data") -> tuple[str | None, Unavailable | None]:
@@ -301,6 +339,7 @@ class _Data:
                 f"needs {location}, which is {_label(read.outcome)}: if it may be absent, "
                 f"start the step with when: exists({location})",
                 absent=not unreadable(read),
+                not_configured=read.not_configured,
             )
         return _readable(read, location)
 
@@ -329,6 +368,7 @@ class _Data:
                 _label(read.outcome),
                 f"needs {location}, which is {_label(read.outcome)} for {_counted(empty, parent)}",
                 absent=not unreadable(read),
+                not_configured=read.not_configured,
             )
         return _readable(read, location)
 
@@ -347,11 +387,13 @@ def _readable(read: LocationRead, location: str) -> list[dict[str, Any]]:
     if read.outcome in _UNREADABLE:
         label = _label(read.outcome)
         text = f"{label} ({read.reason})" if read.reason else label
-        raise Unavailable(location, text, absent=not unreadable(read))
+        raise Unavailable(
+            location, text, absent=not unreadable(read), not_configured=read.not_configured
+        )
     return read.rows
 
 
-def _detail(node: Node, data: _Data, masked: dict[str, set[str]], entity: Entity) -> str:
+def _detail(node: Node, data: _Data, masked: dict[str, Masked], entity: Entity) -> str:
     """The values a failed expectation compared, with masked values hidden."""
     if isinstance(node, Call) and node.rows is not None:
         return _set_detail(node, data, masked, entity)
@@ -367,14 +409,14 @@ def _detail(node: Node, data: _Data, masked: dict[str, set[str]], entity: Entity
 _SHOWN_ROWS = 5
 
 
-def _set_detail(node: Call, data: _Data, masked: dict[str, set[str]], entity: Entity) -> str:
+def _set_detail(node: Call, data: _Data, masked: dict[str, Masked], entity: Entity) -> str:
     """Which rows a failed all(), none() or unique() is about, by their first exposed field."""
     assert node.rows is not None  # only set functions reach here
     location = node.rows.location
     if node.name == "unique":
         assert node.rows.field is not None  # unique takes location.field
         repeated = duplicates(matching_rows(node, data), node.rows.field)
-        if node.rows.field.lower() in masked.get(location, set()):
+        if node.rows.field.lower() in masked.get(location, NOTHING_MASKED):
             return f"{len(repeated)} masked values repeat"
         shown = [f"{value} ({count} times)" for value, count in repeated.items()]
         return "repeated: " + _listed(shown)
@@ -382,7 +424,9 @@ def _set_detail(node: Call, data: _Data, masked: dict[str, set[str]], entity: En
         return "false"
     rows = failing_rows(node, data)
     exposes = entity.locations[location].exposes
-    label = next((f for f in exposes if f.lower() not in masked.get(location, set())), None)
+    label = next(
+        (f for f in exposes if f.lower() not in masked.get(location, NOTHING_MASKED)), None
+    )
     if label is None:
         return f"{len(rows)} rows"
     verb = "fails for" if node.name == "all" else "found"
@@ -399,11 +443,11 @@ def _show_plain(value: Any) -> str:
     return "null" if value is None else str(value)
 
 
-def _reads_masked(node: Node, masked: dict[str, set[str]]) -> bool:
+def _reads_masked(node: Node, masked: dict[str, Masked]) -> bool:
     if isinstance(node, Ref) and len(node.parts) > 1:
-        return node.parts[1].lower() in masked.get(node.parts[0], set())
+        return node.parts[1].lower() in masked.get(node.parts[0], NOTHING_MASKED)
     if isinstance(node, Call) and node.rows is not None and node.rows.field is not None:
-        return node.rows.field.lower() in masked.get(node.rows.location, set())
+        return node.rows.field.lower() in masked.get(node.rows.location, NOTHING_MASKED)
     if isinstance(node, Binary):
         return _reads_masked(node.left, masked) or _reads_masked(node.right, masked)
     return False

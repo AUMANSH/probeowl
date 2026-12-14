@@ -122,6 +122,8 @@ class _Prepared:
     probe: Probe
     entity: Entity
     connectors: dict[str, OpenConnector]
+    # The names of the application's REST connectors: their locations show only what they expose.
+    rest: frozenset[str]
     # The value as entered and the lookup that finds its subject; None for the root key.
     # Kept out of the run, which stores the value masked when it is PII.
     resolve: tuple[str, str] | None = None
@@ -133,6 +135,8 @@ class _Prepared:
     # When no pattern placed the value: the value as entered, and each identifier to try in
     # order with its lookup (None for the root key). The first to find the subject is the run's.
     tries: tuple[str, list[tuple[str, str | None]]] | None = None
+    # Connectors with no binding in this environment, outside Production: Not configured (#25).
+    unbound: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -412,12 +416,25 @@ class RunService:
         return self._masked(run)
 
     def recent(
-        self, application: str, environment: str, before: tuple[datetime, str] | None = None
+        self,
+        application: str,
+        environment: str,
+        before: tuple[datetime, str] | None = None,
+        drafts: bool = False,
     ) -> tuple[list[RunSummary], tuple[datetime, str] | None]:
-        """A page of runs, newest first, and where the next older page starts (None: no more)."""
+        """A page of runs, newest first, and where the next older page starts (None: no more).
+
+        drafts: include drafts' test runs, which are left out unless asked for (#164).
+        """
         with self._store.connect() as conn:
             found = list_runs(
-                conn, self._workspace, application, environment, before, RUNS_PER_PAGE + 1
+                conn,
+                self._workspace,
+                application,
+                environment,
+                before,
+                RUNS_PER_PAGE + 1,
+                drafts=drafts,
             )
         page = found[:RUNS_PER_PAGE]
         more = len(found) > RUNS_PER_PAGE
@@ -496,11 +513,17 @@ class RunService:
         if not stopped:  # a stopped run is skipped before any lookup: no password is needed
             _refuse_missing_passwords(app, used, request.environment, environment.title)
         connectors = self._open(app, entity, request.environment, stopped=bool(stopped))
+        unbound = tuple(sorted(name for name, c in connectors.items() if c is None))
         try:
+            _refuse_unbound(entity, unbound, environment.title, environment.production, identifier)
             check_run(probe, entity, connectors)
         except BaseException:
             _close(c for c in connectors.values() if c is not None)
             raise
+        if tries is not None:
+            # An identifier whose lookup has no binding here is not tried.
+            entered, listed = tries
+            tries = (entered, [t for t in listed if _tried_location(entity, t[0]) not in unbound])
         # Masked if any identifier it may turn out to be is personal data.
         pii = any(entity.identifiers[name].pii for name in possible)
         keys = {
@@ -547,11 +570,13 @@ class RunService:
             probe,
             entity,
             opened,
+            app.rest_connectors,
             resolve,
             _max_lag(app, opened, request.environment),
             environment.production,
             self._generation,
             tries,
+            unbound,
         )
 
     def _remembering(
@@ -966,15 +991,18 @@ class RunService:
                 if run.subject is None:
                     self._finish(run)
                     return
+            connectors: dict[str, OpenConnector | None] = {**prepared.connectors}
+            connectors.update(dict.fromkeys(prepared.unbound))
             result = run_probe(
                 prepared.probe,
                 prepared.entity,
                 run.subject or run.identifier_value,
-                prepared.connectors,
+                connectors,
                 on_location=saved,
                 deadline=time.monotonic() + self._limits.time_limit_s,
                 replica_lag=lags,
                 caveat_unknown_lag=prepared.production,
+                rest_connectors=prepared.rest,
             )
             timed_out = any(r.reason == RUN_TIME_LIMIT for r in result.locations)
             finished = _finished(
@@ -983,6 +1011,7 @@ class RunService:
                 stop_reason=RUN_TIME_LIMIT if timed_out else None,
                 locations=result.locations,
                 expectations=result.expectations,
+                not_applicable=result.not_applicable,
             )
         except KillSwitchEngaged as err:
             # Before its first read it is a new run that never started; after, it stopped.
@@ -1033,7 +1062,7 @@ class RunService:
         value, lookup = prepared.resolve
         run, entity = prepared.run, prepared.entity
         connector = via_connector(entity, run.identifier, prepared.connectors)
-        found = resolve(entity, run.identifier, value, lookup, connector)
+        found = resolve(entity, run.identifier, value, lookup, connector, prepared.rest)
         via = entity.identifiers[run.identifier].via
         assert via is not None  # as above
         lag = lags.get(entity.locations[split_field_ref(via)[0]].using)
@@ -1069,7 +1098,7 @@ class RunService:
                 result = resolve_root(entity, value, prepared.connectors[location.using])
             else:
                 connector = via_connector(entity, name, prepared.connectors)
-                result = resolve(entity, name, value, lookup, connector)
+                result = resolve(entity, name, value, lookup, connector, prepared.rest)
             if result.result.outcome is Outcome.ERROR:
                 errors.append(f"{name}: {result.result.reason}")
             elif result.subjects:
@@ -1128,7 +1157,9 @@ class RunService:
         """
         app = self._applications.get(run.application)
         entity = app.entities.get(run.entity) if app is not None else None
-        return run if entity is None else masked_run(run, entity)
+        return (
+            run if entity is None or app is None else masked_run(run, entity, app.rest_connectors)
+        )
 
     def _save_and_audit(self, run: Run, *events: tuple[str, dict[str, Any]]) -> None:
         """The run and its audit events in one transaction: never one without the other (#242)."""
@@ -1192,6 +1223,43 @@ def _picked(ambiguous: Run, subjects: list[str] | None) -> list[str]:
             {"subjects": f"one or more of: {', '.join(sorted(matched))}"},
         )
     return subjects
+
+
+def _tried_location(entity: Entity, identifier: str) -> str:
+    """The connector an identifier is looked up through: its via location's, else the root's."""
+    via = entity.identifiers[identifier].via
+    location = root_location(entity) if via is None else split_field_ref(via)[0]
+    return entity.locations[location].using
+
+
+def _refuse_unbound(
+    entity: Entity, unbound: tuple[str, ...], environment: str, production: bool, identifier: str
+) -> None:
+    """ConfigError where a connector with no binding here can't simply be Not configured (#25).
+
+    In Production a probe never runs with a location missing: its result would look complete.
+    Elsewhere the root and the identifier's own lookup must be bound, or nothing could be found.
+    """
+    if not unbound:
+        return
+    missing = [f"{name} ({using})" for name, using in all_connectors(entity) if using in unbound]
+    if production:
+        raise ConfigError(
+            f"the probe cannot run in {environment}: {', '.join(missing)} has no binding here; "
+            "in Production every location must be bound"
+        )
+    root = entity.locations[root_location(entity)].using
+    if root in unbound:
+        raise ConfigError(
+            f"the probe cannot run in {environment}: its root location uses {root}, "
+            "which has no binding here"
+        )
+    looked_up = _tried_location(entity, identifier)
+    if looked_up in unbound:
+        raise ConfigError(
+            f"{identifier} is looked up through {looked_up}, which has no binding in "
+            f"{environment}: start from another identifier, such as {entity.root_key}"
+        )
 
 
 def _lookup_for(app: LoadedApplication, entity: Entity, name: str) -> str | None:

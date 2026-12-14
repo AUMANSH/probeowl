@@ -11,7 +11,7 @@ most max_fanout rows, and each of those lookups has its own outcome.
 
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -83,6 +83,9 @@ class LocationRead:
     # Not configured), False when it starts at data read and absent (Missing, an empty link, a
     # count that is not one). The run status rule tells the two apart (#81).
     unreadable_chain: bool = False
+    # Not configured, or Blocked by a chain that starts at one: the connector with no binding
+    # in this environment. What reads it is not applicable rather than unchecked (#25).
+    not_configured: str | None = None
 
     def result(self) -> LocationResult:
         """The masked result that may be stored and shown."""
@@ -112,13 +115,18 @@ class LocationRead:
 def read_locations(
     entity: Entity,
     subject: str,
-    connectors: Mapping[str, Connector],
+    connectors: Mapping[str, Connector | None],
+    rest_connectors: Collection[str],
     on_read: Callable[[LocationResult], None] | None = None,
     deadline: float | None = None,
     replica_lag: Mapping[str, ReplicaLag] | None = None,
     caveat_unknown_lag: bool = False,
 ) -> dict[str, LocationRead]:
     """Read every location of the subject, through the connectors named by `using`.
+
+    A connector given as None has no binding in this environment: its locations are Not
+    configured, with no lookup, and those keyed from them are Blocked (#25).
+    rest_connectors: the names of the REST connectors, whose locations show only what they expose.
 
     deadline: a time.monotonic() value; locations not read by then are Error.
     replica_lag: per connector, its replica's lag measured for this run. A Missing record
@@ -127,7 +135,15 @@ def read_locations(
     carries UNKNOWN_LAG_CAVEAT.
     """
     _check(entity, connectors)
-    reader = _Reader(entity, subject, connectors, deadline, replica_lag or {}, caveat_unknown_lag)
+    reader = _Reader(
+        entity,
+        subject,
+        connectors,
+        rest_connectors,
+        deadline,
+        replica_lag or {},
+        caveat_unknown_lag,
+    )
     done: dict[str, LocationRead] = {}
 
     def finish(read: LocationRead) -> None:
@@ -163,11 +179,21 @@ def read_locations(
     return {name: done[name] for name in entity.locations}
 
 
+def _not_configured(name: str, connector: str) -> LocationRead:
+    # No lookup and no evidence: there is nothing to read here (#25).
+    return LocationRead(
+        name,
+        Outcome.NOT_CONFIGURED,
+        reason=f"{connector} has no binding here",
+        not_configured=connector,
+    )
+
+
 def _out_of_time(name: str, parent: str | None = None, row: int | None = None) -> LocationRead:
     return LocationRead(name, Outcome.ERROR, reason=RUN_TIME_LIMIT, parent=parent, row=row)
 
 
-def _check(entity: Entity, connectors: Mapping[str, Connector]) -> None:
+def _check(entity: Entity, connectors: Mapping[str, Connector | None]) -> None:
     for name, using in all_connectors(entity):
         if using not in connectors:
             raise ConfigError(f"location {name} uses connector {using}, which is not loaded")
@@ -191,12 +217,14 @@ class _Reader:
         self,
         entity: Entity,
         subject: str,
-        connectors: Mapping[str, Connector],
+        connectors: Mapping[str, Connector | None],
+        rest_connectors: Collection[str],
         deadline: float | None,
         replica_lag: Mapping[str, ReplicaLag],
         caveat_unknown_lag: bool,
     ):
         self._entity = entity
+        self._rest = rest_connectors
         self._subject = subject
         self._connectors = connectors
         self._deadline = deadline
@@ -218,6 +246,7 @@ class _Reader:
                     Outcome.BLOCKED,
                     reason=f"{source} is {_label(upstream.outcome)}",
                     unreadable_chain=unreadable(upstream),
+                    not_configured=upstream.not_configured,
                 )
             if len(upstream.rows) != 1:
                 return LocationRead(
@@ -229,6 +258,8 @@ class _Reader:
             parameters[key] = value
         if missing_link is not None and location.fallback is None:
             return LocationRead(name, Outcome.BLOCKED, reason=missing_link)
+        if connector is None:
+            return _not_configured(name, location.using)
         try:
             read = self._look_up(name, location, connector, parameters, missing_link)
         except ReadsStopped:
@@ -268,6 +299,10 @@ class _Reader:
         # The child's lookup uses this row's fields, and the root key.
         parameters: dict[str, object] = {**row, self._entity.root_key: self._subject}
         connector = self._connectors[spec.using]
+        if connector is None:
+            read = _not_configured(child, spec.using)
+            read.parent, read.row = parent, index
+            return read
         try:
             read = self._look_up(child, spec, connector, parameters, None, parent=parent)
         except ReadsStopped:
@@ -343,7 +378,7 @@ class _Reader:
     def _evidence(
         self, location: Location | FanOutLocation, result: LookupResult, parent: str | None
     ) -> Evidence:
-        masked = masked_fields(self._entity, location)
+        masked = masked_fields(self._entity, location, self._rest)
         hidden = self._hidden(location, result.parameters, parent)
         parameters = mask_rows([dict(result.parameters)], hidden)[0]
         rows = mask_rows(result.rows, masked)
@@ -380,12 +415,14 @@ class _Reader:
         if isinstance(location, Location) and location.key_from is not None:
             source, key = split_field_ref(location.key_from)
             upstream = self._entity.locations[source]
-            if key.lower() in masked_fields(self._entity, upstream):
+            if key.lower() in masked_fields(self._entity, upstream, self._rest):
                 hidden.add(key)
         if parent is not None:
             # A fan-out lookup's parameters come from its parent's row: masked there, here too.
             upstream = self._entity.locations[parent]
-            hidden.update(f for f in names if f.lower() in masked_fields(self._entity, upstream))
+            hidden.update(
+                f for f in names if f.lower() in masked_fields(self._entity, upstream, self._rest)
+            )
         return hidden
 
     def _hidden_values(
